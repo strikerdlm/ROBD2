@@ -3,9 +3,10 @@
  * Supports single and multi-select modes with keyboard navigation.
  */
 
-import * as readline from 'readline';
-import { hideCursor, showCursor, clearLines, writeln } from '../core/terminal';
-import { colors } from '../core/colors';
+import { emitKeypressEvents, type Key } from 'node:readline';
+import { PassThrough } from 'node:stream';
+import { hideCursor, showCursor, clearLines, getTerminalSize, writeln } from '../core/terminal';
+import { colors, visibleLength } from '../core/colors';
 
 /** Menu item definition */
 export interface MenuItem<T = unknown> {
@@ -165,351 +166,167 @@ function renderMenu<T>(
   return lines;
 }
 
-/**
- * Calculate scroll offset to keep selected item visible
- */
-function calculateScrollOffset(selectedIndex: number, currentOffset: number, pageSize: number, _totalItems: number): number {
-  if (selectedIndex < currentOffset) {
-    return selectedIndex;
-  }
-  if (selectedIndex >= currentOffset + pageSize) {
-    return selectedIndex - pageSize + 1;
-  }
-  return currentOffset;
-}
+/** One decoder per menu keeps partial escape sequences and listeners local. */
+async function readSelection(
+  timeoutMs: number,
+  onKey: (text: string, key: Key) => boolean
+): Promise<boolean> {
+  const input = process.stdin;
+  if (input.readableEnded || input.destroyed) return false;
 
-/**
- * Display an interactive single-select menu
- * @param options - Menu configuration
- * @returns Promise resolving to selected item value
- */
-export async function selectMenu<T>(options: MenuOptions<T>): Promise<T | null> {
-  const items = options.items;
-  if (items.length === 0) {
-    return null;
-  }
+  const decoder = new PassThrough();
+  emitKeypressEvents(decoder);
+  const wasFlowing = input.readableFlowing === true;
+  const wasRaw = input.isRaw === true;
+  const forward = (data: Buffer): void => { decoder.write(data); };
+  let timeout: NodeJS.Timeout | undefined;
+  let settled = false;
+  let cancel: (() => void) | undefined;
 
-  const pageSize = options.pageSize ?? 10;
-  const loop = options.loop ?? true;
-  const defaultIndex = options.defaultIndex ?? 0;
-  const timeoutMs = options.timeoutMs ?? 300000; // 5 minute default
-
-  // Find first non-disabled item if default is disabled
-  let initialIndex = defaultIndex;
-  const defaultItem = items[defaultIndex];
-  if (defaultItem?.disabled === true) {
-    const firstEnabled = items.findIndex((item) => item.disabled !== true);
-    if (firstEnabled !== -1) {
-      initialIndex = firstEnabled;
-    }
-  }
-
-  let state: MenuState = {
-    selectedIndex: initialIndex,
-    scrollOffset: 0,
-    checkedIndices: new Set(),
-  };
-
-  // Initial render
-  hideCursor();
-  let renderedLines = renderMenu(state, { ...options, isMultiSelect: false });
-  for (const line of renderedLines) {
-    writeln(line);
-  }
-
-  return new Promise<T | null>((resolve) => {
-    const rl = readline.createInterface({
-      input: process.stdin,
-      output: process.stdout,
-      terminal: true,
-    });
-
-    // Enable raw mode for key detection
-    if (process.stdin.isTTY) {
-      process.stdin.setRawMode(true);
-    }
-
-    const cleanup = (): void => {
-      if (process.stdin.isTTY) {
-        process.stdin.setRawMode(false);
-      }
-      rl.close();
-      showCursor();
-    };
-
-    const timeoutId = setTimeout(() => {
-      cleanup();
-      resolve(null);
-    }, timeoutMs);
-
-    const redraw = (): void => {
-      clearLines(renderedLines.length);
-      renderedLines = renderMenu(state, { ...options, isMultiSelect: false });
-      for (const line of renderedLines) {
-        writeln(line);
-      }
-    };
-
-    process.stdin.on('data', (data: Buffer) => {
-      const key = data.toString();
-      const currentItem = items[state.selectedIndex];
-
-      // Handle key presses
-      if (key === '\x03') {
-        // Ctrl+C
-        clearTimeout(timeoutId);
-        cleanup();
-        resolve(null);
-        return;
-      }
-
-      if (key === '\r' || key === '\n') {
-        // Enter - select current item
-        if (currentItem !== undefined && currentItem.disabled !== true) {
-          clearTimeout(timeoutId);
-          cleanup();
-          resolve(currentItem.value);
+  try {
+    if (input.isTTY && !wasRaw) input.setRawMode(true);
+    return await new Promise<boolean>((resolve, reject) => {
+      cancel = () => {
+        settled = true;
+        resolve(false);
+      };
+      decoder.on('keypress', (text: string, key: Key) => {
+        if (settled) return;
+        if (key.name === 'escape' || (key.ctrl && key.name === 'c')) {
+          cancel?.();
           return;
         }
-      }
-
-      if (key === '\x1b[A' || key === 'k') {
-        // Up arrow or k
-        let newIndex = state.selectedIndex - 1;
-
-        if (newIndex < 0) {
-          newIndex = loop ? items.length - 1 : 0;
-        }
-
-        // Skip disabled items
-        let attempts = 0;
-        const maxAttempts = items.length;
-        while (items[newIndex]?.disabled === true && attempts < maxAttempts) {
-          newIndex = newIndex - 1;
-          if (newIndex < 0) {
-            newIndex = loop ? items.length - 1 : 0;
+        try {
+          if (onKey(text, key)) {
+            settled = true;
+            resolve(true);
           }
-          attempts++;
+        } catch (error) {
+          settled = true;
+          reject(error);
         }
-
-        state = {
-          ...state,
-          selectedIndex: newIndex,
-          scrollOffset: calculateScrollOffset(newIndex, state.scrollOffset, pageSize, items.length),
-        };
-        redraw();
-      }
-
-      if (key === '\x1b[B' || key === 'j') {
-        // Down arrow or j
-        let newIndex = state.selectedIndex + 1;
-
-        if (newIndex >= items.length) {
-          newIndex = loop ? 0 : items.length - 1;
-        }
-
-        // Skip disabled items
-        let attempts = 0;
-        const maxAttempts = items.length;
-        while (items[newIndex]?.disabled === true && attempts < maxAttempts) {
-          newIndex = newIndex + 1;
-          if (newIndex >= items.length) {
-            newIndex = loop ? 0 : items.length - 1;
-          }
-          attempts++;
-        }
-
-        state = {
-          ...state,
-          selectedIndex: newIndex,
-          scrollOffset: calculateScrollOffset(newIndex, state.scrollOffset, pageSize, items.length),
-        };
-        redraw();
-      }
-
-      if (key === '\x1b') {
-        // Escape
-        clearTimeout(timeoutId);
-        cleanup();
-        resolve(null);
-      }
-    });
-  });
-}
-
-/**
- * Display an interactive multi-select menu
- * @param options - Multi-select menu configuration
- * @returns Promise resolving to array of selected item values
- */
-export async function multiSelectMenu<T>(options: MultiSelectOptions<T>): Promise<T[]> {
-  const items = options.items;
-  if (items.length === 0) {
-    return [];
-  }
-
-  const pageSize = options.pageSize ?? 10;
-  const loop = options.loop ?? true;
-  const defaultIndex = options.defaultIndex ?? 0;
-  const minSelect = options.minSelect ?? 0;
-  const maxSelect = options.maxSelect ?? items.length;
-  const initialSelected = options.initialSelected ?? [];
-  const timeoutMs = options.timeoutMs ?? 300000; // 5 minute default
-
-  let state: MenuState = {
-    selectedIndex: defaultIndex,
-    scrollOffset: 0,
-    checkedIndices: new Set(initialSelected),
-  };
-
-  const defaultInstructions = `↑/↓ navigate, space toggle, enter confirm${minSelect > 0 ? `, min ${minSelect}` : ''}`;
-
-  // Initial render
-  hideCursor();
-  let renderedLines = renderMenu(state, {
-    ...options,
-    isMultiSelect: true,
-    instructions: options.instructions ?? defaultInstructions,
-  });
-  for (const line of renderedLines) {
-    writeln(line);
-  }
-
-  return new Promise<T[]>((resolve) => {
-    const rl = readline.createInterface({
-      input: process.stdin,
-      output: process.stdout,
-      terminal: true,
-    });
-
-    if (process.stdin.isTTY) {
-      process.stdin.setRawMode(true);
-    }
-
-    const cleanup = (): void => {
-      if (process.stdin.isTTY) {
-        process.stdin.setRawMode(false);
-      }
-      rl.close();
-      showCursor();
-    };
-
-    const timeoutId = setTimeout(() => {
-      cleanup();
-      resolve([]);
-    }, timeoutMs);
-
-    const redraw = (): void => {
-      clearLines(renderedLines.length);
-      renderedLines = renderMenu(state, {
-        ...options,
-        isMultiSelect: true,
-        instructions: options.instructions ?? defaultInstructions,
       });
-      for (const line of renderedLines) {
-        writeln(line);
+      timeout = setTimeout(cancel, timeoutMs);
+      input.once('end', cancel);
+      input.once('close', cancel);
+      input.on('data', forward);
+      input.resume();
+    });
+  } finally {
+    clearTimeout(timeout);
+    input.off('data', forward);
+    if (cancel) {
+      input.off('end', cancel);
+      input.off('close', cancel);
+    }
+    decoder.removeAllListeners('keypress');
+    decoder.destroy();
+    if (!wasFlowing) input.pause();
+    if (input.isTTY && !wasRaw) input.setRawMode(false);
+  }
+}
+
+async function runMenu<T>(options: MultiSelectOptions<T>, multiple: boolean): Promise<T[]> {
+  const { items, defaultIndex = 0, loop = true, timeoutMs = 300000 } = options;
+  const enabled = items.flatMap((item, i) => item.disabled ? [] : [i]);
+  if (!enabled.length) return [];
+
+  const min = options.minSelect ?? 0;
+  const max = Math.min(options.maxSelect ?? enabled.length, enabled.length);
+  if (multiple && (min > max || max < 0)) return [];
+
+  const requestedSize = options.pageSize ?? 10;
+  const pageSize = Number.isInteger(requestedSize) && requestedSize > 0 ? requestedSize : 10;
+  const checked = new Set<number>();
+  for (const index of options.initialSelected ?? []) {
+    if (checked.size >= max) break;
+    if (Number.isInteger(index) && items[index] && !items[index].disabled) checked.add(index);
+  }
+  let position = Math.max(0, enabled.indexOf(defaultIndex));
+  let offset = 0;
+  let lineCount = 0;
+  const instructions = multiple
+    ? '↑/↓ move, space toggle, a/n all/none, enter confirm, esc cancel'
+    : '↑/↓ move, enter select, esc cancel';
+
+  const redraw = (message?: string): void => {
+    const selectedIndex = enabled[position]!;
+    offset = Math.max(selectedIndex - pageSize + 1, Math.min(offset, selectedIndex));
+    const state = { selectedIndex, scrollOffset: offset, checkedIndices: checked };
+    const lines = renderMenu(state, {
+      ...options, pageSize, isMultiSelect: multiple,
+      instructions: options.instructions ?? instructions,
+    });
+    if (multiple) {
+      const range = min ? ` (min ${min})` : '';
+      lines.push(message ?? `${checked.size}/${max} selected${range}`);
+    }
+    if (lineCount) clearLines(lineCount);
+    const columns = Math.max(1, getTerminalSize().columns);
+    lineCount = 0;
+    for (const line of lines) {
+      writeln(line);
+      for (const row of line.split('\n')) {
+        lineCount += Math.max(1, Math.ceil(visibleLength(row) / columns));
       }
-    };
+    }
+  };
 
-    process.stdin.on('data', (data: Buffer) => {
-      const key = data.toString();
-      const currentItem = items[state.selectedIndex];
-
-      if (key === '\x03') {
-        // Ctrl+C
-        clearTimeout(timeoutId);
-        cleanup();
-        resolve([]);
-        return;
+  hideCursor();
+  try {
+    redraw();
+    const confirmed = await readSelection(timeoutMs, (text, key) => {
+      if (key.name === 'return' || key.name === 'enter') {
+        if (!multiple || checked.size >= min) return true;
+        redraw(`Select at least ${min} to continue.`);
+        return false;
       }
 
-      if (key === '\r' || key === '\n') {
-        // Enter - confirm selection
-        if (state.checkedIndices.size >= minSelect) {
-          clearTimeout(timeoutId);
-          cleanup();
-          const selectedValues: T[] = [];
-          for (const index of state.checkedIndices) {
-            const item = items[index];
-            if (item !== undefined) {
-              selectedValues.push(item.value);
-            }
-          }
-          resolve(selectedValues);
-          return;
-        }
-      }
-
-      if (key === ' ') {
-        // Space - toggle selection
-        if (currentItem !== undefined && currentItem.disabled !== true) {
-          const newChecked = new Set(state.checkedIndices);
-          if (newChecked.has(state.selectedIndex)) {
-            newChecked.delete(state.selectedIndex);
-          } else if (newChecked.size < maxSelect) {
-            newChecked.add(state.selectedIndex);
-          }
-          state = { ...state, checkedIndices: newChecked };
+      const up = key.name === 'up' || text === 'k';
+      const down = key.name === 'down' || text === 'j';
+      if (up || down || key.name === 'home' || key.name === 'end') {
+        let next = position + (up ? -1 : 1);
+        if (key.name === 'home') next = 0;
+        if (key.name === 'end') next = enabled.length - 1;
+        if (loop) next = (next + enabled.length) % enabled.length;
+        if (next >= 0 && next < enabled.length && next !== position) {
+          position = next;
           redraw();
         }
-      }
-
-      if (key === '\x1b[A' || key === 'k') {
-        // Up
-        let newIndex = state.selectedIndex - 1;
-        if (newIndex < 0) {
-          newIndex = loop ? items.length - 1 : 0;
-        }
-        state = {
-          ...state,
-          selectedIndex: newIndex,
-          scrollOffset: calculateScrollOffset(newIndex, state.scrollOffset, pageSize, items.length),
-        };
-        redraw();
-      }
-
-      if (key === '\x1b[B' || key === 'j') {
-        // Down
-        let newIndex = state.selectedIndex + 1;
-        if (newIndex >= items.length) {
-          newIndex = loop ? 0 : items.length - 1;
-        }
-        state = {
-          ...state,
-          selectedIndex: newIndex,
-          scrollOffset: calculateScrollOffset(newIndex, state.scrollOffset, pageSize, items.length),
-        };
-        redraw();
-      }
-
-      if (key === 'a') {
-        // Select all
-        const newChecked = new Set<number>();
-        const maxToSelect = Math.min(maxSelect, items.length);
-        for (let i = 0; i < items.length && newChecked.size < maxToSelect; i++) {
-          const item = items[i];
-          if (item !== undefined && item.disabled !== true) {
-            newChecked.add(i);
+      } else if (multiple && text === ' ') {
+        const index = enabled[position]!;
+        if (!checked.delete(index)) {
+          if (checked.size >= max) {
+            redraw(`Select at most ${max}. Clear an item first.`);
+            return false;
           }
+          checked.add(index);
         }
-        state = { ...state, checkedIndices: newChecked };
+        redraw();
+      } else if (multiple && (text === 'a' || text === 'n')) {
+        checked.clear();
+        if (text === 'a') enabled.slice(0, max).forEach(index => checked.add(index));
         redraw();
       }
-
-      if (key === 'n') {
-        // Deselect all
-        state = { ...state, checkedIndices: new Set() };
-        redraw();
-      }
-
-      if (key === '\x1b') {
-        // Escape
-        clearTimeout(timeoutId);
-        cleanup();
-        resolve([]);
-      }
+      return false;
     });
-  });
+    if (!confirmed) return [];
+    const selected = multiple ? [...checked] : [enabled[position]!];
+    return selected.map(index => items[index]!.value);
+  } finally {
+    showCursor();
+  }
+}
+
+/** Resolve the selected value, or null on cancellation or when no item is enabled. */
+export async function selectMenu<T>(options: MenuOptions<T>): Promise<T | null> {
+  const values = await runMenu(options, false);
+  return values.length ? values[0]! : null;
+}
+
+/** Return the checked values in selection order, or an empty list on cancellation. */
+export async function multiSelectMenu<T>(options: MultiSelectOptions<T>): Promise<T[]> {
+  return runMenu(options, true);
 }
 
 export default { selectMenu, multiSelectMenu };

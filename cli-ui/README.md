@@ -192,6 +192,12 @@ progress.stop()
 
 ### Interactive Menus
 
+Use the arrow keys or `j` and `k` to move between enabled entries.
+`Home` and `End` jump to the first and last choices. In multi-select menus,
+press Space to toggle, `a` to select up to the limit, or `n` to clear.
+Enter confirms. Escape, Ctrl+C, timeouts and closed input cancel the menu
+and return `null` for single select or an empty list for multi-select.
+
 ```typescript
 // Single select
 const value = await selectMenu({
